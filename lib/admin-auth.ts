@@ -3,6 +3,8 @@ import 'server-only';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cookies } from 'next/headers';
+import { createClient } from '@supabase/supabase-js';
+import { canonicalUrl, pricingDatabase } from './canonical-commerce';
 
 const SESSION_TTL_SECONDS = 8 * 60 * 60;
 const FAILED_LOGIN_DELAY_MS = 2_000;
@@ -114,4 +116,55 @@ export async function requireAdminSession(): Promise<AdminSession> {
   const session = await getAdminSession();
   if (!session) throw new Error('UNAUTHORIZED');
   return session;
+}
+
+function licenseAuthClient() {
+  const email = process.env.ADMIN_LICENSE_EMAIL?.trim().toLowerCase();
+  const publicKey = process.env.SUPABASE_PUBLISHABLE_KEY?.trim();
+  if (!email || !publicKey) throw new Error('LICENSE_ADMIN_NOT_CONFIGURED');
+  const client = createClient(canonicalUrl(), publicKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+  return { email, client };
+}
+
+async function signInLicenseAdmin(password?: string) {
+  const { email, client } = licenseAuthClient();
+  if (typeof password !== 'string' || !password || Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    throw new Error('LICENSE_ADMIN_VERIFICATION_FAILED');
+  }
+  const signIn = await client.auth.signInWithPassword({ email, password });
+  const user = signIn.data.user;
+  if (signIn.error || !user?.email_confirmed_at || user.email?.toLowerCase() !== email) {
+    throw new Error('LICENSE_ADMIN_VERIFICATION_FAILED');
+  }
+  return { client, user };
+}
+
+export async function inviteLicenseAdmin() {
+  await requireAdminSession();
+  const { email } = licenseAuthClient();
+  const origin = process.env.APP_URL;
+  if (!origin) throw new Error('LICENSE_ADMIN_NOT_CONFIGURED');
+  const redirectTo = new URL('/admin/license-setup', origin);
+  if (redirectTo.protocol !== 'https:') throw new Error('LICENSE_ADMIN_NOT_CONFIGURED');
+  const { error } = await pricingDatabase().auth.admin.inviteUserByEmail(email, { redirectTo: redirectTo.href });
+  if (error) throw new Error('LICENSE_ADMIN_INVITE_FAILED');
+}
+
+export function licenseAdminVerificationRequired() {
+  return process.env.NODE_ENV === 'production' ||
+    !/^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(process.env.SUPABASE_URL ?? '');
+}
+
+export async function requireLicenseAdmin(password?: string): Promise<string | null> {
+  await requireAdminSession();
+  if (!licenseAdminVerificationRequired()) return null;
+
+  const { client, user } = await signInLicenseAdmin(password);
+  try {
+    return user.id;
+  } finally {
+    await client.auth.signOut({ scope: 'local' }).catch(() => {});
+  }
 }

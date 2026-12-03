@@ -8,7 +8,7 @@ type Auth = typeof import('../lib/admin-auth');
 const password = 'correct-admin-password';
 const secret = 'ab'.repeat(32);
 
-function setup(production = false) {
+function setup(production = false, authMock?: unknown) {
   const env: Record<string, string | undefined> = {
     NODE_ENV: production ? 'production' : 'development',
     ADMIN_DASHBOARD_PASSWORD: password,
@@ -19,6 +19,8 @@ function setup(production = false) {
   let now = 1_800_000_000_000;
   class Clock extends Date { static now() { return now; } }
   const auth = loadServerModule<Auth>('lib/admin-auth.ts', {
+    './canonical-commerce': { canonicalUrl: () => 'https://example.supabase.co' },
+    ...(authMock ? { '@supabase/supabase-js': { createClient: () => ({ auth: authMock }) } } : {}),
     'next/headers': { cookies: async () => ({
       get: (name: string) => values.has(name) ? { value: values.get(name) } : undefined,
       set: (name: string, value: string, options: Record<string, unknown>) => {
@@ -29,6 +31,43 @@ function setup(production = false) {
   }, { process: { env }, Date: Clock });
   return { auth, env, values, writes, advance: (milliseconds: number) => { now += milliseconds; } };
 }
+
+test('production license operations require the signed session and configured account password', async () => {
+  const user = { id: 'operator', email: 'admin@example.test', email_confirmed_at: '2026-11-14' };
+  const signIns: unknown[] = [];
+  const signOuts: unknown[] = [];
+  const { auth, env } = setup(true, {
+    signInWithPassword: async (input: { email: string; password: string }) => {
+      signIns.push(input);
+      if (input.password !== 'license-password') return { data: { user: null }, error: new Error('wrong password') };
+      return { data: { user } };
+    },
+    signOut: async (options: unknown) => { signOuts.push(options); },
+  });
+  await assert.rejects(auth.requireLicenseAdmin('license-password'), /UNAUTHORIZED/);
+  await auth.createAdminSession();
+  await assert.rejects(auth.requireLicenseAdmin('license-password'), /NOT_CONFIGURED/);
+  env.ADMIN_LICENSE_EMAIL = ' Admin@Example.Test ';
+  env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_fixture';
+  await assert.rejects(auth.requireLicenseAdmin(), /VERIFICATION_FAILED/);
+  assert.equal(signIns.length, 0);
+  await assert.rejects(auth.requireLicenseAdmin('wrong-password'), /VERIFICATION_FAILED/);
+  assert.equal(await auth.requireLicenseAdmin('license-password'), user.id);
+  assert.equal(signOuts.length, 1);
+  assert.equal((signOuts[0] as { scope: string }).scope, 'local');
+  user.email = 'other@example.test';
+  await assert.rejects(auth.requireLicenseAdmin('license-password'), /VERIFICATION_FAILED/);
+  assert.ok(signIns.every(value => (value as { email: string }).email === 'admin@example.test'));
+});
+
+test('the license password exemption is limited to a loopback database outside production', async () => {
+  const { auth, env } = setup();
+  await auth.createAdminSession();
+  env.SUPABASE_URL = 'https://qckpwckfukyurkobrsig.supabase.co';
+  await assert.rejects(auth.requireLicenseAdmin('password'), /NOT_CONFIGURED/);
+  env.SUPABASE_URL = 'http://127.0.0.1:54330';
+  assert.equal(await auth.requireLicenseAdmin(), null);
+});
 
 test('wrong and malformed passwords wait two seconds; exact passwords pass', async () => {
   const { auth } = setup();

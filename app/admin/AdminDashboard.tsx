@@ -5,7 +5,7 @@ import { useFormStatus } from 'react-dom';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { PLAN_LABELS, STATUS_LABELS, LICENSE_STATUS_LABELS, KEY_PAGE_SIZE, isKeyPlan, type DashboardData } from '@/lib/admin-key-options';
-import { generateKeysAction, logoutAction } from './actions';
+import { generateKeysAction, inviteLicenseAdminAction, logoutAction } from './actions';
 import { revokeKeyAction } from './site-actions';
 import { GeneratedKeysModal, type GeneratedBatch } from './GeneratedKeysModal';
 import { adminSurface, field, glassPanel, primaryButton, secondaryButton } from './admin-ui';
@@ -13,8 +13,10 @@ import { adminSurface, field, glassPanel, primaryButton, secondaryButton } from 
 const statusStyles = {
   available: 'border-cyan-300/20 bg-cyan-300/5 text-cyan-200',
   assigned: 'border-emerald-300/20 bg-emerald-300/5 text-emerald-200',
+  unavailable: 'border-rose-300/20 bg-rose-300/5 text-rose-200',
   active: 'border-emerald-300/20 bg-emerald-300/5 text-emerald-200',
   revoked: 'border-rose-300/20 bg-rose-300/5 text-rose-200',
+  expired: 'border-amber-300/20 bg-amber-300/5 text-amber-200',
 };
 function SignOutButton() {
   const { pending } = useFormStatus();
@@ -25,29 +27,57 @@ function date(value: string | null) {
   return new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kuala_Lumpur' }).format(new Date(value));
 }
 
-export function AdminDashboard({ data, showLocalPreview, embedded = false }: { data: DashboardData | null; showLocalPreview: boolean; embedded?: boolean }) {
+function LicenseVerificationFields({ prefix, pending }: { prefix: string; pending: boolean }) {
+  return <div>
+    <label htmlFor={`${prefix}-password`} className="mb-2 block text-xs text-white/70">License admin password</label>
+    <input id={`${prefix}-password`} name="password" type="password" autoComplete="current-password" required maxLength={1024} disabled={pending} className={field} />
+  </div>;
+}
+
+function LicensePasswordSetup() {
+  const [pending, startTransition] = useTransition();
+  const [inviteNotice, setInviteNotice] = useState('');
+
+  function sendInvite() {
+    setInviteNotice('');
+    startTransition(async () => {
+      try {
+        const result = await inviteLicenseAdminAction();
+        setInviteNotice('ok' in result ? 'Invitation sent. Open it to set your license admin password.' : result.error);
+      } catch { setInviteNotice('The invitation request was interrupted.'); }
+    });
+  }
+
+  return <details className="my-4 rounded-xl border border-white/10 p-4">
+    <summary className="cursor-pointer text-sm text-cyan-200">Set up the license admin password</summary>
+    <div className="mt-4">
+      <button type="button" disabled={pending} onClick={sendInvite} className={secondaryButton}>Send password setup invitation</button>
+      {inviteNotice && <p role="status" className="mt-2 text-sm">{inviteNotice}</p>}
+    </div>
+  </details>;
+}
+
+export function AdminDashboard({ data, showLocalPreview, embedded = false, requireVerification = false }: { data: DashboardData | null; showLocalPreview: boolean; embedded?: boolean; requireVerification?: boolean }) {
   const router = useRouter();
   const [pending, startTransition] = useTransition();
   const [batch, setBatch] = useState<GeneratedBatch | null>(null);
   const [error, setError] = useState('');
   const [revokeId, setRevokeId] = useState<string | null>(null);
   const [revokeError, setRevokeError] = useState('');
-  const [revokeNotice, setRevokeNotice] = useState('');
   const revokeDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     if (revokeId) { setRevokeError(''); revokeDialog.current?.showModal(); }
     else revokeDialog.current?.close();
   }, [revokeId]);
 
-  function revoke() {
+  function revoke(form: FormData) {
     if (!revokeId) return;
     setRevokeError('');
-    setRevokeNotice('');
     startTransition(async () => {
       try {
-        const result = await revokeKeyAction(revokeId);
+        const result = await revokeKeyAction(revokeId, String(form.get('password') ?? ''));
         if ('error' in result) setRevokeError(result.error);
-        else { setRevokeNotice(result.warning ?? ''); setRevokeId(null); router.refresh(); }
+        else { setRevokeId(null); router.refresh(); }
       } catch { setRevokeError('The request was interrupted. Refresh inventory to check the license status before retrying.'); }
     });
   }
@@ -58,8 +88,8 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
     setError('');
     startTransition(async () => {
       try {
-        const result = await generateKeysAction(plan, Number(form.get('count')));
-        if (Array.isArray(result)) setBatch({ codes: result, plan });
+        const result = await generateKeysAction(plan, Number(form.get('count')), String(form.get('password') ?? ''));
+        if (Array.isArray(result)) { setBatch({ codes: result, plan }); router.refresh(); }
         else setError(result.error);
       } catch { setError('The request was interrupted. Check inventory before submitting another batch.'); }
     });
@@ -86,7 +116,6 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
         {!embedded && <form action={logoutAction}><SignOutButton /></form>}
       </div>
     </header>
-    {revokeNotice && <p role="status" className="mb-5 text-sm text-amber-200">{revokeNotice}</p>}
 
     {!data ? <div className={`${glassPanel} p-7`}>
       <p role="alert" className="text-sm text-amber-200">Inventory is unavailable. Check the database configuration or try again shortly.</p>
@@ -113,9 +142,9 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
         <div>
           <p className="font-mono text-[10px] tracking-widest text-cyan-200">NEW BATCH</p>
           <h2 className="mt-2! text-xl font-semibold tracking-tight">Provision activation keys</h2>
-          <p className="mt-2! max-w-sm text-sm leading-6 text-white/70">Generate up to 100 extension keys. Save the codes now; this panel shows them once.</p>
+          <p className="mt-2! max-w-sm text-sm leading-6 text-white/70">Generate up to 100 keys. Each key activates one device. Extension keys are lifetime and internal check keys expire in seven days.</p>
         </div>
-        <form action={generate} className="grid gap-3 sm:grid-cols-[1fr_100px_auto] sm:items-end">
+        <form action={generate} className="grid gap-3 sm:grid-cols-2 sm:items-end">
           <div>
             <label htmlFor="provision-plan" className="mb-2 block text-xs text-white/70">Provisioning plan</label>
             <select id="provision-plan" name="plan" defaultValue="extension" disabled={pending} className={field}>
@@ -126,10 +155,13 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
             <label htmlFor="provision-count" className="mb-2 block text-xs text-white/70">Number of keys</label>
             <input id="provision-count" name="count" type="number" min={1} max={100} step={1} defaultValue={1} required disabled={pending} className={field} />
           </div>
-          <button disabled={pending || Boolean(batch)} className={primaryButton}>{pending ? 'Generating…' : 'Generate keys'}</button>
-          {error && <p role="alert" className="text-sm text-rose-300 sm:col-span-3">{error}</p>}
+          {requireVerification && <LicenseVerificationFields prefix="provision" pending={pending} />}
+          <button disabled={pending || Boolean(batch)} className={`${primaryButton} sm:col-span-2`}>{pending ? 'Generating…' : 'Generate keys'}</button>
+          {error && <p role="alert" className="text-sm text-rose-300 sm:col-span-2">{error}</p>}
         </form>
       </section>
+
+      {requireVerification && <LicensePasswordSetup />}
 
       <section className="overflow-hidden rounded-2xl border border-white/10 bg-white/[0.015]">
         <div className="flex flex-wrap items-center justify-between gap-5 border-b border-white/10 p-5 lg:p-6">
@@ -150,7 +182,7 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
           <table className="w-full min-w-[1000px] border-collapse text-left text-xs">
             <caption className="sr-only">Activation keys identified by hash prefix; all timestamps in Malaysia time.</caption>
             <thead className="bg-white/[0.025] font-mono text-[10px] uppercase tracking-wider text-white/50">
-              <tr>{['Hash identifier', 'Plan', 'Inventory status', 'License status', 'Buyer email', 'Device ID', 'Activated · MYT', 'Action'].map(label => <th key={label} scope="col" className="px-5 py-4 font-medium">{label}</th>)}</tr>
+              <tr>{['Hash identifier', 'Plan', 'Inventory status', 'License status', 'Buyer email', 'Device ID', 'Activated · MYT', 'Expires · MYT', 'Action'].map(label => <th key={label} scope="col" className="px-5 py-4 font-medium">{label}</th>)}</tr>
             </thead>
             <tbody className="divide-y divide-white/5">
               {data.keys.map(key => <tr key={key.id} className="hover:bg-white/[0.025]">
@@ -161,9 +193,10 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
                 <td className="max-w-56 break-all px-5 py-5 text-white/70">{key.buyer_email ?? '—'}</td>
                 <td className="max-w-40 break-all px-5 py-5 font-mono text-white/50">{key.device_id ?? '—'}</td>
                 <td className="whitespace-nowrap px-5 py-5 text-white/50">{date(key.activated_at)}</td>
+                <td className="whitespace-nowrap px-5 py-5 text-white/50">{date(key.expires_at ?? null)}</td>
                 <td className="px-5 py-5">{key.license_id && key.license_status === 'active' && <button disabled={pending} onClick={() => setRevokeId(key.license_id)} className="text-rose-200 hover:text-rose-100">Revoke</button>}</td>
               </tr>)}
-              {data.keys.length === 0 && <tr><td colSpan={8} className="px-6 py-16 text-center text-white/70">No keys match these filters. Choose another plan or status.</td></tr>}
+              {data.keys.length === 0 && <tr><td colSpan={9} className="px-6 py-16 text-center text-white/70">No keys match these filters. Choose another plan or status.</td></tr>}
             </tbody>
           </table>
         </div>
@@ -179,7 +212,16 @@ export function AdminDashboard({ data, showLocalPreview, embedded = false }: { d
     </>}
     <GeneratedKeysModal batch={batch} onDiscard={() => setBatch(null)} />
     <dialog ref={revokeDialog} aria-labelledby="revoke-title" onClose={() => setRevokeId(null)} onCancel={event => { if (pending) event.preventDefault(); }} className="fixed inset-0 m-auto w-[calc(100%_-_2rem)] max-w-md rounded-2xl border border-white/15 bg-zinc-950 p-7 text-white backdrop:bg-black/80 backdrop:backdrop-blur-sm">
-      {revokeId && <><h2 id="revoke-title" className="text-xl font-semibold">Revoke this license?</h2><p className="mt-3! text-sm leading-6 text-white/70">This license will no longer be valid. Its buyer and activation details will remain in the ledger, and its inventory key stays assigned.</p>{revokeError && <p role="alert" className="mt-4! text-sm text-rose-200">{revokeError}</p>}<div className="mt-6 flex flex-wrap gap-3"><button className={secondaryButton} disabled={pending} onClick={() => setRevokeId(null)}>Cancel</button><button className={primaryButton} disabled={pending} onClick={revoke}>{pending ? 'Revoking…' : 'Confirm revocation'}</button></div></>}
+      {revokeId && <form action={revoke} className="space-y-4">
+        <h2 id="revoke-title" className="text-xl font-semibold">Revoke this license?</h2>
+        <p className="text-sm leading-6 text-white/70">Revocation disables this extension license.</p>
+        {requireVerification && <LicenseVerificationFields prefix="revoke" pending={pending} />}
+        {revokeError && <p role="alert" className="text-sm text-rose-200">{revokeError}</p>}
+        <div className="flex flex-wrap gap-3">
+          <button type="button" className={secondaryButton} disabled={pending} onClick={() => setRevokeId(null)}>Cancel</button>
+          <button className={primaryButton} disabled={pending}>{pending ? 'Revoking…' : 'Confirm revocation'}</button>
+        </div>
+      </form>}
     </dialog>
   </section>;
 }

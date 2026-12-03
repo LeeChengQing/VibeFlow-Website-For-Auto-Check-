@@ -2,7 +2,7 @@
 
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
-import { createAdminSession, deleteAdminSession, requireAdminSession, verifyAdminPassword } from '@/lib/admin-auth';
+import { createAdminSession, deleteAdminSession, inviteLicenseAdmin, requireLicenseAdmin, verifyAdminPassword } from '@/lib/admin-auth';
 import { generateActivationCode, hashActivationCode } from '@/lib/admin-keys';
 import { isKeyPlan, type ActionError } from '@/lib/admin-key-options';
 import { pricingDatabase } from '@/lib/canonical-commerce';
@@ -26,28 +26,37 @@ export async function logoutAction(): Promise<void> {
   redirect('/admin');
 }
 
-export async function generateKeysAction(plan: string, count: number): Promise<string[] | ActionError> {
+export async function inviteLicenseAdminAction(): Promise<{ ok: true } | ActionError> {
   try {
-    await requireAdminSession();
-    if(process.env.NODE_ENV==='production')return {error:'Privileged key provisioning is disabled pending MFA, fresh authentication and audit acceptance.'};
+    await inviteLicenseAdmin();
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'UNAUTHORIZED') return { error: 'Your session has expired. Sign in again.' };
+    return { error: 'Could not send the invitation. Check whether the license administrator already accepted it.' };
+  }
+}
+
+export async function generateKeysAction(plan: string, count: number, password?: string): Promise<string[] | ActionError> {
+  try {
     if (!isKeyPlan(plan) || !Number.isInteger(count) || count < 1 || count > 100) {
       return { error: 'Choose a valid plan and a whole number of keys from 1 to 100.' };
     }
-    if(!['extension','internal_check'].includes(plan))return {error:'Phone and bundle purchases are fulfilled only from verified payments; no notification keys are issued.'};
+    if (plan !== 'extension' && plan !== 'internal_check') return { error: 'Choose Extension or Internal check.' };
+    const actor = await requireLicenseAdmin(password);
     const db = pricingDatabase();
     const codes = Array.from({ length: count }, generateActivationCode);
-    const rows = codes.map(code => {
-      const key_hash = hashActivationCode(code);
-      return {license_key:code,license_key_hash:key_hash,plan:plan==='internal_check'?'trial':'lifetime_license',...(plan==='internal_check'?{expires_at:new Date(Date.now()+7*86400000).toISOString()}:{})};
+    const { error } = await db.rpc('issue_admin_plugin_licenses', {
+      p_key_hashes: codes.map(hashActivationCode),
+      p_plan: plan === 'internal_check' ? 'trial' : 'lifetime_license',
+      p_actor: actor,
     });
-    // A single multi-row INSERT is atomic. Do not insert per code or return DB records.
-    const { error } = await db.from('plugin_licenses').insert(rows);
     if (error) return { error: 'Could not create the batch. Please try again.' };
     revalidatePath('/admin');
     return codes;
   } catch (error) {
-    return { error: error instanceof Error && error.message === 'UNAUTHORIZED'
-      ? 'Your session has expired. Sign in again before creating keys.'
-      : 'Key provisioning is unavailable. Please contact the site operator.' };
+    const reason = error instanceof Error ? error.message : '';
+    if (reason === 'UNAUTHORIZED') return { error: 'Your session has expired. Sign in again before creating keys.' };
+    if (reason === 'LICENSE_ADMIN_VERIFICATION_FAILED') return { error: 'Check your license admin account password.' };
+    return { error: 'Key provisioning is unavailable. Check the license admin configuration.' };
   }
 }

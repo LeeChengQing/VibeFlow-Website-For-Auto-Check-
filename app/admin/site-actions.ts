@@ -1,9 +1,9 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { requireAdminSession } from '@/lib/admin-auth';
+import { requireAdminSession, requireLicenseAdmin } from '@/lib/admin-auth';
 import { validateSiteConfig, type SiteActionResult } from '@/lib/site-config';
-import { mutateSiteSettings, getSiteManagementData, getSiteAdminDatabase, recordSiteActivity } from '@/lib/site-settings';
+import { mutateSiteSettings, getSiteManagementData, getSiteAdminDatabase } from '@/lib/site-settings';
 import { storeSiteAsset, validateConfigAssets, prepareSignedSiteUpload, completeSignedSiteUpload } from '@/lib/site-assets';
 
 function safeError(error: unknown): SiteActionResult {
@@ -51,23 +51,23 @@ export async function uploadSiteAssetAction(form: FormData): Promise<SiteActionR
     return { ok: true, assetId: asset.id, src: kind === 'guide' ? `/api/site/assets/${asset.id}` : undefined };
   } catch (error) { return safeError(error); }
 }
-export async function revokeKeyAction(id: string): Promise<SiteActionResult & { warning?: string }> {
+export async function revokeKeyAction(id: string, password?: string): Promise<SiteActionResult> {
   try {
-    await requireAdminSession();
     if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) throw new Error('INVALID_SITE_CONFIG');
+    const actor = await requireLicenseAdmin(password);
     const db = await getSiteAdminDatabase();
-    // Conditional UPDATE prevents duplicate revocation and never releases stock.
-    const { data, error } = await db.from('plugin_licenses').update({ status: 'revoked' })
-      .eq('id', id).eq('status', 'active').select('id').maybeSingle();
-    if (error || !data) return { error: 'Could not revoke this license. It may already be revoked.' };
-    let warning: string | undefined;
-    // This schema has no revocation RPC; activity is a separate write. Report an
-    // audit failure without asking the operator to repeat an already committed update.
-    try { await recordSiteActivity('revoke_license', `Revoked issued license ${id}`); }
-    catch { warning = 'License revoked. Activity logging is temporarily unavailable.'; }
+    const { data, error } = await db.rpc('revoke_plugin_license', {
+      p_license_id: id,
+      p_note: `Website admin ${actor ?? '(local)'}`,
+    });
+    if (error || data?.ok !== true) return { error: 'Could not revoke this license.' };
     revalidatePath('/admin');
-    return warning ? { ok: true, warning } : { ok: true };
-  } catch (error) { return safeError(error); }
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'LICENSE_ADMIN_VERIFICATION_FAILED') return { error: 'Check your license admin account password.' };
+    if (error instanceof Error && error.message === 'LICENSE_ADMIN_NOT_CONFIGURED') return { error: 'License admin verification is unavailable. Check the license admin configuration.' };
+    return safeError(error);
+  }
 }
 
 export async function prepareSiteUploadAction(kind: 'guide' | 'release', mime: string, size: number, name: string): Promise<SiteActionResult> {

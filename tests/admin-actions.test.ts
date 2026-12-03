@@ -1,29 +1,18 @@
 import assert from 'node:assert/strict';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { loadServerModule } from './helpers/server-module';
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync, readdirSync } from 'node:fs';
 
 type Actions = typeof import('../app/admin/actions');
-type LicenseEncryption = { encryptLicenseKey(plaintext: string, keyHash: string): string; decryptLicenseKey(encoded: string, keyHash: string): string };
-const previousEncryptionKey = process.env.LICENSE_KEY_ENCRYPTION_KEY;
-process.env.LICENSE_KEY_ENCRYPTION_KEY ??= Buffer.alloc(32, 9).toString('base64');
-const encryption = loadServerModule<LicenseEncryption>('lib/license-key-encryption.ts', {});
-
-after(() => {
-  if (previousEncryptionKey === undefined) delete process.env.LICENSE_KEY_ENCRYPTION_KEY;
-  else process.env.LICENSE_KEY_ENCRYPTION_KEY = previousEncryptionKey;
-});
-
-function setup(options: { authorized?: boolean; dbError?: boolean; passwordValid?: boolean; unavailable?: boolean } = {}) {
-  const batches: Record<string, unknown>[][] = [];
+function setup(options: { authorized?: boolean; licensePasswordValid?: boolean; dbError?: boolean; passwordValid?: boolean; unavailable?: boolean } = {}) {
+  const batches: { p_key_hashes: string[]; p_plan: string; p_actor: string }[] = [];
   const events: string[] = [];
   const keys = loadServerModule<typeof import('../lib/admin-keys')>('lib/admin-keys.ts', {});
   const shared = loadServerModule('lib/admin-key-options.ts', {});
   const actions = loadServerModule<Actions>('app/admin/actions.ts', {
     '@/lib/admin-key-options': shared,
     '@/lib/admin-keys': keys,
-    '@/lib/license-key-encryption': encryption,
     '@/lib/admin-auth': {
       verifyAdminPassword: async () => {
         if (options.unavailable) throw new Error('sensitive configuration detail');
@@ -31,14 +20,16 @@ function setup(options: { authorized?: boolean; dbError?: boolean; passwordValid
       },
       createAdminSession: async () => { events.push('session'); },
       deleteAdminSession: async () => { events.push('logout'); },
-      requireAdminSession: async () => { if (options.authorized === false) throw new Error('UNAUTHORIZED'); },
+      requireLicenseAdmin: async () => {
+        if (options.authorized === false) throw new Error('UNAUTHORIZED');
+        if (options.licensePasswordValid === false) throw new Error('LICENSE_ADMIN_VERIFICATION_FAILED');
+        return '00000000-0000-4000-8000-000000000001';
+      },
     },
-    '@/lib/canonical-commerce': { pricingDatabase: () => ({ from: (table: string) => {
-      assert.equal(table, 'plugin_licenses');
-      return { insert: async (rows: Record<string, unknown>[]) => {
-        batches.push(rows);
-        return { error: options.dbError ? { message: 'database-private-detail' } : null };
-      } };
+    '@/lib/canonical-commerce': { pricingDatabase: () => ({ rpc: async (name: string, args: typeof batches[number]) => {
+      assert.equal(name, 'issue_admin_plugin_licenses');
+      batches.push(args);
+      return { error: options.dbError ? { message: 'database-private-detail' } : null };
     } }) },
     'next/cache': { revalidatePath: (path: string) => { events.push(`revalidate:${path}`); } },
     'next/navigation': { redirect: (path: string) => { throw new Error(`REDIRECT:${path}`); } },
@@ -66,9 +57,11 @@ test('logout clears the cookie and redirects even with an expired session', asyn
 });
 
 test('unauthorized or invalid provisioning never inserts or returns codes', async () => {
-  const denied = setup({ authorized: false });
-  assert.ok(!Array.isArray(await denied.actions.generateKeysAction('bundle', 1)));
-  assert.equal(denied.batches.length, 0);
+  for (const options of [{ authorized: false }, { licensePasswordValid: false }]) {
+    const denied = setup(options);
+    assert.ok(!Array.isArray(await denied.actions.generateKeysAction('extension', 1)));
+    assert.equal(denied.batches.length, 0);
+  }
   const { actions, batches, events } = setup();
   for (const plan of ['invalid', '__proto__', 'constructor', 'BUNDLE', '']) {
     assert.ok(!Array.isArray(await actions.generateKeysAction(plan, 1)));
@@ -80,20 +73,18 @@ test('unauthorized or invalid provisioning never inserts or returns codes', asyn
   assert.deepEqual(events, []);
 });
 
-test('one batch insert provisions canonical plugin keys; phone and bundle sales do not generate manual keys', async () => {
+test('one batch call provisions hash-only plugin keys with the verified actor', async () => {
   const { actions, batches, events, keys } = setup();
   for (const plan of ['extension', 'internal_check']) {
     const result = await actions.generateKeysAction(plan, 100);
     assert.ok(Array.isArray(result));
     assert.equal(result.length, 100);
     const batch = batches.at(-1)!;
-    assert.equal(batch.length, 100);
-    batch.forEach((row, index) => {
-      assert.equal(row.license_key_hash, keys.hashActivationCode(result[index]));
-      assert.equal(row.license_key, result[index]);
-      assert.equal(row.plan, plan==='internal_check'?'trial':'lifetime_license');
-      if(plan==='internal_check')assert.ok(Date.parse(String(row.expires_at))>Date.now());
-    });
+    assert.equal(batch.p_key_hashes.length, 100);
+    batch.p_key_hashes.forEach((hash, index) => assert.equal(hash, keys.hashActivationCode(result[index])));
+    assert.equal(batch.p_plan, plan === 'internal_check' ? 'trial' : 'lifetime_license');
+    assert.equal(batch.p_actor, '00000000-0000-4000-8000-000000000001');
+    assert.ok(!JSON.stringify(batch).includes(result[0]));
   }
   for(const plan of ['semester','yearly','bundle'])assert.ok(!Array.isArray(await actions.generateKeysAction(plan,1)));
   assert.equal(batches.length, 2);

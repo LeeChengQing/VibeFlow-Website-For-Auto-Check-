@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
-import { getAdminSession } from '@/lib/admin-auth';
+import { getAdminSession, licenseAdminVerificationRequired } from '@/lib/admin-auth';
 import { getAdminDashboardData, type AdminSearchParams } from '@/lib/admin-key-data';
 import { isLocalAdminPreview } from '@/lib/admin-local';
 import { AdminLoginForm } from './AdminLoginForm';
@@ -30,7 +30,7 @@ export default async function AdminPage({ searchParams }: { searchParams: Promis
   let data = null;
   try { data = await getAdminDashboardData(await searchParams); }
   catch { /* Preserve the dashboard instance and one-time modal during read failures. */ }
-  const inventory = <><Link href="/admin/pricing" className="button secondary">价格与优惠排期</Link><AdminDashboard data={data} showLocalPreview={showLocalPreview} embedded /></>;
+  const inventory = <><Link href="/admin/pricing" className="button secondary">价格与优惠排期</Link><AdminDashboard data={data} showLocalPreview={showLocalPreview} requireVerification={licenseAdminVerificationRequired()} embedded /></>;
   let management = null;
   let operations = { local: false, orders: [], tickets: [] } as Awaited<ReturnType<typeof getSiteOperations>>;
   const [settingsResult, operationsResult] = await Promise.allSettled([getSiteManagementData(), getSiteOperations()]);
